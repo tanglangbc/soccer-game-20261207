@@ -1,262 +1,247 @@
-// Sunset Strikers — players and AI.
-// One job: build the two squads and decide how every non-controlled
-// player moves: positioning, pressing, supporting runs, keeper dives.
+// Sunset Strikers — squads, roles and AI.
+// GK + DF + MF + FW + ST per side. The controlled player is the home outfielder
+// nearest the ball; everyone else is driven by role-based AI.
 
-import {
-  PITCH, GOAL_MOUTH, FORMATIONS, PLAYER_NAMES, TEAMS, TUNE, DIFFICULTIES, clamp,
-} from './config.js';
-import { dist, vecNorm, clampToPitch, goalMouthTop, goalMouthBottom } from './physics.js';
+import { PITCH, GOAL, FORMATION, ROLES, DIFFICULTY, clamp, dist, lerp } from './config.js';
+import { clampToPitch } from './physics.js';
 
-export function createPlayers(rng) {
-  const players = [];
-  for (const teamId of ['home', 'away']) {
-    const formation = FORMATIONS[teamId];
-    const names = PLAYER_NAMES[teamId];
-    const team = TEAMS[teamId];
-    formation.forEach((slot, i) => {
-      players.push({
-        id: `${teamId}-${i}`,
-        team: teamId,
-        role: slot.role,
-        name: names[i],
-        number: i === 0 ? 1 : [4, 5, 8, 9][i - 1],
-        homeX: PITCH.x + PITCH.w * slot.x,
-        homeY: PITCH.y + PITCH.h * slot.y,
-        x: PITCH.x + PITCH.w * slot.x,
-        y: PITCH.y + PITCH.h * slot.y,
-        vx: 0,
-        vy: 0,
-        facing: teamId === 'home' ? 1 : -1,
-        stamina: 100,
-        sprinting: false,
-        speed: 1,
-        dive: 0, // keeper dive timer: >0 while mid-dive
-        diveDir: 0,
-        tackleCooldown: 0,
-        hasBall: false,
-        skin: team.skinTones[Math.floor(rng() * team.skinTones.length)],
-        bobPhase: rng() * Math.PI * 2,
+const NAMES = {
+  home: ['MARCO', 'DIEGO', 'LEO', 'RAFI', 'NICO'],
+  away: ['OTTO', 'BRUNO', 'KAI', 'MILO', 'FINN'],
+};
+
+export function makeSquads() {
+  const squads = [];
+  for (const team of ['home', 'away']) {
+    for (let i = 0; i < 5; i++) {
+      squads.push({
+        team, role: ROLES[i], num: i + 1, name: NAMES[team][i],
+        x: 640, y: 360, vx: 0, vy: 0, faceX: team === 'home' ? 1 : -1, faceY: 0,
+        stamina: 100, sprinting: false, sprintDist: 0,
+        dive: 0, diveX: 0, diveY: 0, // goalkeeper dive animation timer/target
+        aiTimer: Math.random() * 0.5, passCooldown: 0, shootCooldown: 0, tackleCooldown: 0,
+        spotX: 640, spotY: 360,
       });
-    });
-  }
-  return players;
-}
-
-export function resetPositions(players, kickoffTeam) {
-  for (const p of players) {
-    p.x = p.homeX;
-    p.y = p.homeY;
-    p.vx = 0;
-    p.vy = 0;
-    p.dive = 0;
-    p.diveDir = 0;
-    p.tackleCooldown = 0;
-    p.hasBall = false;
-  }
-  // Kickoff: the conceding team's striker takes the ball at the spot.
-  const taker = players.find((p) => p.team === kickoffTeam && p.role === 'FW');
-  if (taker) taker.hasBall = true;
-  return taker;
-}
-
-// The player the human controls: nearest outfield home player to the ball.
-export function pickControlled(players, current) {
-  const candidates = players.filter((p) => p.team === 'home' && p.role !== 'GK');
-  let best = candidates[0];
-  let bestD = Infinity;
-  for (const p of candidates) {
-    const d = dist(p.x, p.y, current?.ballX ?? 640, current?.ballY ?? 360);
-    if (d < bestD) {
-      bestD = d;
-      best = p;
     }
   }
-  return best;
+  return squads;
 }
 
-// Move a player toward a target at a given speed: steer the velocity
-// toward the wanted one, so the player reaches top speed quickly and
-// stops promptly instead of sliding.
-export function moveToward(p, tx, ty, speed, dt) {
-  const dx = tx - p.x;
-  const dy = ty - p.y;
+// Formation spot for a player, shifted by where the ball is (team shape follows play).
+export function formationSpot(p, ball, team) {
+  const f = FORMATION[p.num - 1];
+  const dir = team === 'home' ? 1 : -1;
+  const attackShift = team === 'home'
+    ? (ball.x - 640) / 640 * 0.35
+    : (640 - ball.x) / 640 * 0.35;
+  const bx = 640 + dir * (f.x - 0.5) * (PITCH.x1 - PITCH.x0) * 0.92;
+  const by = PITCH.y0 + f.y * (PITCH.y1 - PITCH.y0);
+  const sx = clamp(bx + attackShift * 260, PITCH.x0 + 30, PITCH.x1 - 30);
+  const sy = clamp(by + (ball.y - 360) * 0.18, PITCH.y0 + 30, PITCH.y1 - 30);
+  return { x: sx, y: sy };
+}
+
+export function resetPositions(state) {
+  for (const p of state.players) {
+    const spot = formationSpot(p, state.ball, p.team);
+    p.x = spot.x; p.y = spot.y; p.vx = 0; p.vy = 0; p.stamina = 100; p.dive = 0; p.err = 0;
+  }
+  // Kickoff: the ST of the kicking-off team takes the ball at centre.
+  const taker = state.players.find((p) => p.team === state.kickoffTeam && p.role === 'ST');
+  taker.x = 640; taker.y = 360;
+  state.ball.x = 640; state.ball.y = 360; state.ball.z = 0;
+  state.ball.vx = 0; state.ball.vy = 0; state.ball.vz = 0;
+  state.ballCarrier = taker;
+  state.ball.lastTouch = state.kickoffTeam;
+  state.ball.loose = false;
+  state.controlled = state.players.indexOf(state.players.find((p) => p.team === 'home' && p.role === 'ST'));
+}
+
+function moveToward(p, tx, ty, speed, dt) {
+  const dx = tx - p.x, dy = ty - p.y;
   const d = Math.hypot(dx, dy);
-  const rate = Math.min(1, 10 * dt);
-  if (d < 4) {
-    const decay = Math.exp(-8 * dt);
-    p.vx *= decay;
-    p.vy *= decay;
-    return;
-  }
-  const wantX = (dx / d) * speed;
-  const wantY = (dy / d) * speed;
-  p.vx += (wantX - p.vx) * rate;
-  p.vy += (wantY - p.vy) * rate;
-  if (Math.abs(p.vx) > 4) p.facing = p.vx > 0 ? 1 : -1;
+  if (d < 4) { p.vx *= 0.8; p.vy *= 0.8; return; }
+  const s = Math.min(speed, d / Math.max(dt, 0.001));
+  p.vx = (dx / d) * s; p.vy = (dy / d) * s;
+  p.x += p.vx * dt; p.y += p.vy * dt;
+  p.faceX = dx / d; p.faceY = dy / d;
+  const c = clampToPitch(p.x, p.y); p.x = c.x; p.y = c.y;
 }
 
-// Apply velocity and pitch bounds (no drag here: movement code steers
-// the velocity itself, and tackle lunges decay through that steering).
-export function integratePlayer(p, dt) {
-  p.x += p.vx * dt;
-  p.y += p.vy * dt;
-  clampToPitch(p, p.role === 'GK', p.team);
-}
-
-// --- AI -----------------------------------------------------------------
-
-function formationSpot(p, ball, teamAttackingRight) {
-  // Shift the formation toward the ball: the team compresses as a unit.
-  const shiftX = (ball.x - (PITCH.x + PITCH.w / 2)) * 0.28;
-  const shiftY = (ball.y - (PITCH.y + PITCH.h / 2)) * 0.22;
-  let x = p.homeX + shiftX;
-  let y = p.homeY + shiftY;
-  if (p.role === 'FW') {
-    // The striker pushes up when their team has the ball.
-    x += (teamAttackingRight ? 1 : -1) * 60;
-  }
-  return { x, y };
-}
-
-// Goalkeeper: hold the line between the ball and the centre of the goal,
-// step out when the ball is close, dive when a shot is on target.
-export function keeperUpdate(p, ball, dt, difficulty, state) {
-  const myGoalX = p.team === 'home' ? PITCH.x : PITCH.x + PITCH.w;
-  const goalCx = PITCH.y + PITCH.h / 2;
-  const ballDist = dist(ball.x, ball.y, myGoalX, goalCx);
-  const t = clamp(1 - ballDist / 700, 0, 1);
-  // Stand on the line from the ball to the goal centre, a step out.
-  const lineX = myGoalX + (p.team === 'home' ? 1 : -1) * (14 + t * 46);
-  const lineY = goalCx + clamp((ball.y - goalCx) * 0.42, -GOAL_MOUTH / 2, GOAL_MOUTH / 2);
-  if (p.dive > 0) {
-    p.dive -= dt;
-    p.x += p.diveDir * 520 * dt;
-    p.y += p.diveDir * 260 * dt;
-    return;
-  }
-  moveToward(p, lineX, lineY, TUNE.walkSpeed * 0.9, dt);
-  // Dive: a fast ball heading for our goal, far enough out to react to
-  // (a point-blank shot is unsaveable) and close enough to reach.
-  const ballSpeed = Math.hypot(ball.vx, ball.vy);
-  const headingAtUs = p.team === 'home' ? ball.vx < -260 : ball.vx > 260;
-  const reach = 150 * difficulty.gkReach;
-  if (ballSpeed > 420 && headingAtUs && ballDist > 130 && ballDist < reach + 260) {
-    const willEnter = ball.y > goalMouthTop() - 30 && ball.y < goalMouthBottom() + 30;
-    if (willEnter && state.rng() < 0.75) {
-      p.dive = 0.55;
-      p.diveDir = ball.y > goalCx ? 1 : -1;
-      // A diving keeper parries the ball back out into play, not a
-      // smother: the rebound is live, which is where goals come from.
-      ball.vx = -ball.vx * 0.45;
-      ball.vy += p.diveDir * 260;
-      ball.lift = 0.3;
-      state.events.push({ type: 'save', team: p.team, x: p.x, y: p.y });
-    } else if (willEnter) {
-      // The keeper dives and misses: the dive still shows.
-      p.dive = 0.55;
-      p.diveDir = ball.y > goalCx ? 1 : -1;
-    }
-  }
-}
-
-// Outfield AI for one player.
-export function aiUpdate(p, state, dt) {
-  const { ball, players, difficulty } = state;
-  const hasBallTeam = state.possession; // 'home' | 'away' | null
-  const myTeamHasBall = hasBallTeam === p.team;
-  const carrier = players.find((q) => q.hasBall);
-  const isClosestToBall = carrier
-    ? p === nearestOutfield(players, p.team, ball.x, ball.y)
-    : false;
-
-  if (p.role === 'GK') {
-    keeperUpdate(p, ball, dt, difficulty, state);
-    return;
-  }
-
-  if (p.hasBall) {
-    // The carrier dribbles toward the opponent goal, steering around
-    // the nearest defender.
-    const goalX = p.team === 'home' ? PITCH.x + PITCH.w : PITCH.x;
-    const goalY = PITCH.y + PITCH.h / 2;
-    const defender = nearestOutfield(players, p.team === 'home' ? 'away' : 'home', p.x, p.y);
-    let tx = goalX;
-    let ty = goalY;
-    if (defender && dist(p.x, p.y, defender.x, defender.y) < 90) {
-      // Sidestep the press: curve away from the defender.
-      const away = p.y < defender.y ? -1 : 1;
-      ty = p.y + away * 130;
-      tx = p.x + (p.team === 'home' ? 60 : -60);
-    }
-    const speed = TUNE.walkSpeed * 0.98 * (p.team === 'away' ? difficulty.cpuSpeed : 1);
-    moveToward(p, tx, ty, speed, dt);
-    // AI shoots when in range and the lane is open; passes when pressed.
-    const goalDist = dist(p.x, p.y, goalX, goalY);
-    if (goalDist < 380 && state.rng() < dt * difficulty.cpuReact * 2.0) {
-      state.aiShoot(p);
-    } else if (defender && dist(p.x, p.y, defender.x, defender.y) < 60 && state.rng() < dt * difficulty.cpuReact * 2.6) {
-      state.aiPass(p);
-    }
-    return;
-  }
-
-  if (myTeamHasBall) {
-    // Support: spread out, offer a lane, make a run past the carrier.
-    const spot = formationSpot(p, ball, p.team === 'home');
-    const carrierX = carrier ? carrier.x : ball.x;
-    const ahead = p.team === 'home' ? carrierX + 110 : carrierX - 110;
-    const tx = p.role === 'FW' ? ahead : spot.x;
-    const ty = p.role === 'FW' ? clamp(ball.y + (p.homeY - (PITCH.y + PITCH.h / 2)) * 0.6, PITCH.y + 40, PITCH.y + PITCH.h - 40) : spot.y;
-    const speed = TUNE.walkSpeed * 0.85 * (p.team === 'away' ? difficulty.cpuSpeed : 1);
-    moveToward(p, tx, ty, speed, dt);
-    return;
-  }
-
-  // Defending: the closest outfielder presses the carrier, the rest
-  // fall back into shape and cut the passing lanes. Right after a
-  // kickoff the press holds for a moment, as the laws require.
-  const grace = state.time - (state.kickoffAt || 0) < 1.5;
-  if (isClosestToBall && carrier && !grace) {
-    const speed = TUNE.walkSpeed * 1.02 * (p.team === 'away' ? difficulty.cpuSpeed : 1);
-    moveToward(p, carrier.x, carrier.y, speed, dt);
-    // Tackle when in range: a lunge that can win the ball.
-    if (dist(p.x, p.y, carrier.x, carrier.y) < TUNE.stealRadius + 6 && p.tackleCooldown <= 0) {
-      state.aiTackle(p, carrier);
-    }
-  } else {
-    const spot = formationSpot(p, ball, p.team === 'home');
-    // Drop between the ball and our own goal.
-    const myGoalX = p.team === 'home' ? PITCH.x : PITCH.x + PITCH.w;
-    const tx = (spot.x + myGoalX) / 2 + (ball.x - spot.x) * 0.2;
-    const speed = TUNE.walkSpeed * 0.8 * (p.team === 'away' ? difficulty.cpuSpeed : 1);
-    moveToward(p, tx, spot.y, speed, dt);
-  }
-}
-
-export function nearestOutfield(players, team, x, y) {
-  let best = null;
-  let bestD = Infinity;
-  for (const p of players) {
+function nearestOpponentToBall(state, team) {
+  let best = null, bd = 1e9;
+  for (const p of state.players) {
     if (p.team !== team || p.role === 'GK') continue;
-    const d = dist(p.x, p.y, x, y);
-    if (d < bestD) {
-      bestD = d;
-      best = p;
+    const d = dist(p.x, p.y, state.ball.x, state.ball.y);
+    if (d < bd) { bd = d; best = p; }
+  }
+  return { p: best, d: bd };
+}
+
+export function chooseControlled(state) {
+  // Home outfielder nearest the ball becomes the controlled player.
+  let best = null, bd = 1e9;
+  for (let i = 0; i < state.players.length; i++) {
+    const p = state.players[i];
+    if (p.team !== 'home' || p.role === 'GK') continue;
+    const d = dist(p.x, p.y, state.ball.x, state.ball.y);
+    if (d < bd) { bd = d; best = i; }
+  }
+  if (best !== null) state.controlled = best;
+}
+
+// Main per-frame update for every player. `api` carries the actions main.js owns.
+export function updatePlayers(state, dt, input, api) {
+  const diff = DIFFICULTY[state.difficulty];
+  const carrier = state.ballCarrier;
+  const carrierTeam = carrier ? carrier.team : state.ball.lastTouch;
+
+  for (let i = 0; i < state.players.length; i++) {
+    const p = state.players[i];
+    if (p.dive > 0) { // goalkeeper mid-dive: slide to the dive target
+      p.dive -= dt;
+      p.x = lerp(p.x, p.diveX, Math.min(1, dt * 10));
+      p.y = lerp(p.y, p.diveY, Math.min(1, dt * 10));
+      continue;
+    }
+    // Cooldowns tick for every player, every frame.
+    p.passCooldown = Math.max(0, p.passCooldown - dt);
+    p.shootCooldown = Math.max(0, p.shootCooldown - dt);
+    p.tackleCooldown = Math.max(0, p.tackleCooldown - dt);
+    const isControlled = i === state.controlled && p.team === 'home' && !state.auto;
+    const isCarrier = carrier === p;
+
+    if (p.role === 'GK') {
+      updateGoalkeeper(state, p, dt, diff);
+      continue;
+    }
+
+    if (isControlled) {
+      updateControlled(state, p, dt, input, api, isCarrier);
+      continue;
+    }
+
+    // ---- AI ----
+    const aiSpeed = 185 * (p.team === 'away' ? diff.aiSpeed : 0.96);
+    p.aiTimer -= dt;
+    if (isCarrier) {
+      // AI with the ball: dribble at goal, pass if crowded, shoot in range.
+      const goalX = p.team === 'home' ? PITCH.x1 : PITCH.x0;
+      const goalY = 360;
+      const dGoal = dist(p.x, p.y, goalX, goalY);
+      const press = nearestOpponentToBall(state, p.team === 'home' ? 'away' : 'home');
+      if (dGoal < 300 && p.shootCooldown <= 0 && state.rng() < diff.aiShoot * dt * 2.2) {
+        api.shoot(state, p, state.rng() < 0.5 ? 'placed' : 'driven', 0.55 + state.rng() * 0.35);
+        p.shootCooldown = 2.5;
+      } else if (press.d < 46 && p.passCooldown <= 0 && state.rng() < diff.aiPass * dt * 2.5) {
+        api.passBall(state, p);
+        p.passCooldown = 2;
+      } else {
+        // Sidestep a close presser instead of dribbling straight into them.
+        const lane = p.y < 360 ? 1 : -1;
+        if (press.d < 70) {
+          moveToward(p, p.x + (p.team === 'home' ? 50 : -50), p.y + lane * 130, aiSpeed, dt);
+        } else {
+          moveToward(p, goalX - (p.team === 'home' ? 40 : -40), goalY + lane * 40, aiSpeed, dt);
+        }
+      }
+    } else if (carrierTeam === p.team) {
+      // Teammate of the carrier: offer a lane, stay spread.
+      const spot = formationSpot(p, state.ball, p.team);
+      const spread = p.num % 2 === 0 ? 46 : -46;
+      moveToward(p, spot.x, clamp(spot.y + spread, PITCH.y0 + 26, PITCH.y1 - 26), aiSpeed * 0.85, dt);
+    } else {
+      // Defending: nearest outfielder presses, the rest hold shape.
+      const press = nearestOpponentToBall(state, p.team);
+      if (press.p === p && carrier) {
+        moveToward(p, carrier.x, carrier.y, aiSpeed * 1.04, dt);
+        // AI tackle when right on the carrier — but not spammed: one try per 1.5s.
+        if (dist(p.x, p.y, carrier.x, carrier.y) < 26 && p.tackleCooldown <= 0 && state.rng() < 0.9 * dt) {
+          p.tackleCooldown = 1.5;
+          api.tackle(state, p, carrier);
+        }
+      } else {
+        const spot = formationSpot(p, state.ball, p.team);
+        moveToward(p, spot.x, spot.y, aiSpeed * 0.8, dt);
+      }
     }
   }
-  return best;
-}
-
-// Stamina: sprinting drains, resting restores; exhausted players slow.
-export function updateStamina(p, sprinting, dt) {
-  if (sprinting && p.stamina > 0) {
-    p.stamina = Math.max(0, p.stamina - TUNE.sprintDrain * dt);
-    p.sprinting = true;
-  } else {
-    p.stamina = Math.min(100, p.stamina + TUNE.staminaRegen * dt);
-    p.sprinting = false;
+  // Stamina regen for everyone not sprinting.
+  for (const p of state.players) {
+    if (!p.sprinting) p.stamina = Math.min(100, p.stamina + 11 * dt);
   }
-  p.speed = p.stamina <= 0 ? 0.72 : 1;
 }
 
-export { DIFFICULTIES };
+function updateGoalkeeper(state, p, dt, diff) {
+  const ownGoalX = p.team === 'home' ? PITCH.x0 : PITCH.x1;
+  const dir = p.team === 'home' ? 1 : -1;
+  const ball = state.ball;
+  // Hold the line, tracking the ball — but a shot in flight leaves the keeper
+  // a step off its line (p.err, set when the shot is taken), so it can beat him.
+  const ballFast = !state.ballCarrier && Math.hypot(ball.vx, ball.vy) > 200;
+  const err = ballFast ? (p.err || 0) : 0;
+  const gx = ownGoalX + dir * 34;
+  const gy = clamp(ball.y + err, GOAL.y0 - 30, GOAL.y1 + 30);
+  const speed = 165 * diff.aiReact;
+  moveToward(p, gx, gy, speed, dt);
+  // Catch only a slow loose ball that reaches the keeper — never a struck shot.
+  if (!state.ballCarrier && ball.z < 30 && dist(p.x, p.y, ball.x, ball.y) < 24 && Math.hypot(ball.vx, ball.vy) < 120) {
+    state.ballCarrier = p;
+    state.ball.lastTouch = p.team;
+    state.ball.loose = false;
+    state.ball.vx = 0; state.ball.vy = 0; state.ball.vz = 0; state.ball.z = 0;
+    state.events.push({ type: 'save', team: p.team, text: `${p.name} gathers it` });
+    state.stats[p.team].saves += 1;
+  }
+}
+
+function updateControlled(state, p, dt, input, api, isCarrier) {
+  const mv = input.moveVector();
+  // Mouse: click on the pitch sets a move target for the controlled player.
+  let tx = null, ty = null;
+  if (input.mouse.down && !input.mouse._used) {
+    input.mouse._used = true;
+    if (input.mouse.y > PITCH.y0 - 10 && input.mouse.y < PITCH.y1 + 10) { tx = input.mouse.x; ty = input.mouse.y; }
+  }
+  const sprinting = input.down('Shift') && p.stamina > 1 && (mv.active || tx !== null);
+  let speed = 205;
+  if (sprinting) {
+    speed = 295;
+    p.stamina = Math.max(0, p.stamina - 24 * dt);
+    p.sprintDist += speed * dt;
+    state.stats.home.sprint += speed * dt;
+  }
+  p.sprinting = sprinting;
+  if (mv.active) {
+    p.vx = mv.x * speed; p.vy = mv.y * speed;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.faceX = mv.x; p.faceY = mv.y;
+    const c = clampToPitch(p.x, p.y); p.x = c.x; p.y = c.y;
+  } else if (tx !== null) {
+    moveToward(p, tx, ty, speed, dt);
+  } else { p.vx *= 0.85; p.vy *= 0.85; }
+
+  if (!isCarrier) return;
+  // With the ball: pass, shoot (charge on hold, fire on release), tackle.
+  if (input.wasPressed(' ')) api.passBall(state, p);
+  if (input.wasPressed('x')) {
+    const foe = nearestOpponentToBall(state, 'away');
+    if (foe.p && foe.d < 30) api.tackle(state, p, foe.p);
+  }
+  const chargeKeys = [['j', '1', 'driven'], ['k', '2', 'placed'], ['l', '3', 'chip']];
+  for (const [k1, k2, type] of chargeKeys) {
+    if (input.down(k1, k2)) {
+      if (!state.charge.active) state.charge = { active: true, type, power: 0, startedAt: state.elapsed };
+      state.charge.type = type;
+      state.charge.power = Math.min(1, state.charge.power + dt / 0.85);
+    }
+  }
+  const released = chargeKeys.some(([k1, k2]) => input.keys.has(k1) === false && input.keys.has(k2) === false) && state.charge.active;
+  // Fire when every charge key is released after charging.
+  const anyHeld = chargeKeys.some(([k1, k2]) => input.down(k1, k2));
+  if (state.charge.active && !anyHeld) {
+    api.shoot(state, p, state.charge.type, Math.max(0.25, state.charge.power));
+    state.charge = { active: false, type: 'driven', power: 0 };
+  }
+  void released;
+}

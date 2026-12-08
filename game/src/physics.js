@@ -1,153 +1,88 @@
-// Sunset Strikers — ball and body physics.
-// One job: vectors, friction, wall/post bounces and goal detection.
+// Sunset Strikers — ball physics: friction, walls, posts, goal detection.
+// The ball carries a height z so chip shots arc over the keeper.
 
-import { PITCH, GOAL_MOUTH, GOAL_DEPTH, TUNE } from './config.js';
+import { PITCH, GOAL, clamp } from './config.js';
 
-export function makeVec(x = 0, y = 0) {
-  return { x, y };
+export function makeBall() {
+  return { x: 640, y: 360, z: 0, vx: 0, vy: 0, vz: 0, lastTouch: 'home', loose: true, touchTimer: 0 };
 }
 
-export function vecLen(v) {
-  return Math.hypot(v.x, v.y);
-}
-
-export function vecNorm(v) {
-  const len = vecLen(v);
-  if (len < 1e-6) return { x: 0, y: 0 };
-  return { x: v.x / len, y: v.y / len };
-}
-
-export function vecScale(v, s) {
-  return { x: v.x * s, y: v.y * s };
-}
-
-export function vecAdd(a, b) {
-  return { x: a.x + b.x, y: a.y + b.y };
-}
-
-export function dist(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
-}
-
-// Goal mouth vertical span, in pitch coordinates.
-export function goalMouthTop() {
-  return PITCH.y + PITCH.h / 2 - GOAL_MOUTH / 2;
-}
-
-export function goalMouthBottom() {
-  return PITCH.y + PITCH.h / 2 + GOAL_MOUTH / 2;
-}
-
-// Move the ball one step: friction, side walls, goal posts, net back.
-// Returns 'home' | 'away' | null — which team just scored, if any.
-// `events` (optional) collects { type: 'post' } when a post is struck.
-export function stepBall(ball, dt, events = null) {
-  const damp = Math.exp(-TUNE.ballFriction * dt);
-  ball.vx *= damp;
-  ball.vy *= damp;
-  const speed = Math.hypot(ball.vx, ball.vy);
-  if (speed < TUNE.ballStopSpeed) {
-    ball.vx = 0;
-    ball.vy = 0;
-  }
+// Step the ball one frame. Returns an event string: 'goal-home' | 'goal-away' | 'post' | null.
+export function stepBall(ball, dt) {
   ball.x += ball.vx * dt;
   ball.y += ball.vy * dt;
-  ball.spin += speed * dt * 0.02;
-
-  const r = TUNE.ballRadius;
-  const top = PITCH.y + r;
-  const bottom = PITCH.y + PITCH.h - r;
-  const mouthTop = goalMouthTop();
-  const mouthBottom = goalMouthBottom();
-
-  // Top / bottom walls: bounce.
-  if (ball.y < top) {
-    ball.y = top;
-    ball.vy = Math.abs(ball.vy) * 0.82;
-  } else if (ball.y > bottom) {
-    ball.y = bottom;
-    ball.vy = -Math.abs(ball.vy) * 0.82;
+  ball.z += ball.vz * dt;
+  if (ball.z > 0) {
+    ball.vz -= 520 * dt; // gravity pulls a lofted ball back down
+    if (ball.z <= 0) { ball.z = 0; ball.vz = 0; }
   }
+  // Per-frame drag: a rolling ball keeps ~99.3% of its speed per frame (~65%/s),
+  // a lofted one ~99.7% — shots still travel, they do not die mid-pitch.
+  const groundDrag = ball.z > 0 ? 0.997 : 0.993;
+  ball.vx *= Math.pow(groundDrag, dt * 60);
+  ball.vy *= Math.pow(groundDrag, dt * 60);
+  if (Math.abs(ball.vx) < 4) ball.vx = 0;
+  if (Math.abs(ball.vy) < 4) ball.vy = 0;
 
-  // Goal posts: the two mouth corners on each side bounce the ball.
-  const postBounce = (px, py) => {
-    const d = dist(ball.x, ball.y, px, py);
-    if (d < r + 4 && d > 0.001) {
-      const nx = (ball.x - px) / d;
-      const ny = (ball.y - py) / d;
-      const dot = ball.vx * nx + ball.vy * ny;
-      if (dot < 0) {
-        ball.vx -= 2 * dot * nx;
-        ball.vy -= 2 * dot * ny;
-        ball.vx *= 0.86;
-        ball.vy *= 0.86;
-      }
-      ball.x = px + nx * (r + 4);
-      ball.y = py + ny * (r + 4);
-      if (events) events.push({ type: 'post' });
-      return true;
+  // Top and bottom walls always bounce.
+  if (ball.y < PITCH.y0 + 9) { ball.y = PITCH.y0 + 9; ball.vy = Math.abs(ball.vy) * 0.72; }
+  if (ball.y > PITCH.y1 - 9) { ball.y = PITCH.y1 - 9; ball.vy = -Math.abs(ball.vy) * 0.72; }
+
+  const inMouth = ball.y > GOAL.y0 && ball.y < GOAL.y1;
+  // Goal detection: crossing the line inside the mouth, low enough to count.
+  if (ball.x < PITCH.x0 - 4 && inMouth && ball.z < 46) return 'goal-away';
+  if (ball.x > PITCH.x1 + 4 && inMouth && ball.z < 46) return 'goal-home';
+  // End lines are walls ONLY outside the goal mouth: a shot on target must be
+  // allowed to cross the line. (A ball too high to score is caught by the net.)
+  const scoreable = inMouth && ball.z < 46;
+  if (ball.x < PITCH.x0 + 9 && !scoreable) {
+    ball.x = PITCH.x0 + 9;
+    const nearPost = Math.abs(ball.y - GOAL.y0) < 26 || Math.abs(ball.y - GOAL.y1) < 26;
+    ball.vx = Math.abs(ball.vx) * 0.7;
+    if (nearPost && Math.abs(ball.vx) > 60) return 'post';
+  }
+  if (ball.x > PITCH.x1 - 9 && !scoreable) {
+    ball.x = PITCH.x1 - 9;
+    const nearPost = Math.abs(ball.y - GOAL.y0) < 26 || Math.abs(ball.y - GOAL.y1) < 26;
+    ball.vx = -Math.abs(ball.vx) * 0.7;
+    if (nearPost && Math.abs(ball.vx) > 60) return 'post';
+  }
+  // Back of the net: a high ball over the bar (or a goal ball rolling on) is
+  // absorbed instead of flying off the pitch.
+  if (ball.x < PITCH.x0 - 30) { ball.x = PITCH.x0 - 30; ball.vx = Math.abs(ball.vx) * 0.25; ball.vy *= 0.5; }
+  if (ball.x > PITCH.x1 + 30) { ball.x = PITCH.x1 + 30; ball.vx = -Math.abs(ball.vx) * 0.25; ball.vy *= 0.5; }
+  // Posts: a ball clipping the mouth edge deflects.
+  for (const py of [GOAL.y0, GOAL.y1]) {
+    if (Math.abs(ball.x - PITCH.x0) < 14 && Math.abs(ball.y - py) < 10 && Math.abs(ball.vx) > 80) {
+      ball.vx = Math.abs(ball.vx) * 0.6; ball.vy = (ball.y > py ? 1 : -1) * 160; return 'post';
     }
-    return false;
-  };
-  postBounce(PITCH.x, mouthTop);
-  postBounce(PITCH.x, mouthBottom);
-  postBounce(PITCH.x + PITCH.w, mouthTop);
-  postBounce(PITCH.x + PITCH.w, mouthBottom);
-
-  // Goal lines: inside the mouth the ball crosses into the net.
-  if (ball.x < PITCH.x - GOAL_DEPTH && ball.y > mouthTop && ball.y < mouthBottom) {
-    return 'away'; // ball entered the left (home) goal: away scores
+    if (Math.abs(ball.x - PITCH.x1) < 14 && Math.abs(ball.y - py) < 10 && Math.abs(ball.vx) > 80) {
+      ball.vx = -Math.abs(ball.vx) * 0.6; ball.vy = (ball.y > py ? 1 : -1) * 160; return 'post';
+    }
   }
-  if (ball.x > PITCH.x + PITCH.w + GOAL_DEPTH && ball.y > mouthTop && ball.y < mouthBottom) {
-    return 'home'; // ball entered the right (away) goal: home scores
-  }
-
-  // Outside the mouth, the end lines bounce the ball back in.
-  if (ball.x < PITCH.x + r && !(ball.y > mouthTop && ball.y < mouthBottom)) {
-    ball.x = PITCH.x + r;
-    ball.vx = Math.abs(ball.vx) * 0.8;
-  } else if (ball.x > PITCH.x + PITCH.w - r && !(ball.y > mouthTop && ball.y < mouthBottom)) {
-    ball.x = PITCH.x + PITCH.w - r;
-    ball.vx = -Math.abs(ball.vx) * 0.8;
-  }
-
-  // Inside the net, the back of the net stops the ball.
-  if (ball.x < PITCH.x - GOAL_DEPTH + r) ball.x = PITCH.x - GOAL_DEPTH + r;
-  if (ball.x > PITCH.x + PITCH.w + GOAL_DEPTH - r) ball.x = PITCH.x + PITCH.w + GOAL_DEPTH - r;
   return null;
 }
 
-// Push two overlapping players apart so the pack never stacks.
-export function separatePlayers(players) {
-  for (let i = 0; i < players.length; i += 1) {
-    for (let j = i + 1; j < players.length; j += 1) {
-      const a = players[i];
-      const b = players[j];
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const d = Math.hypot(dx, dy);
-      const min = TUNE.playerRadius * 2 - 2;
-      if (d < min && d > 0.001) {
-        const push = (min - d) / 2;
-        const nx = dx / d;
-        const ny = dy / d;
-        a.x -= nx * push;
-        a.y -= ny * push;
-        b.x += nx * push;
-        b.y += ny * push;
-      }
-    }
-  }
+export function kickBall(ball, tx, ty, speed, loft, team) {
+  const dx = tx - ball.x, dy = ty - ball.y;
+  const d = Math.hypot(dx, dy) || 1;
+  ball.vx = (dx / d) * speed;
+  ball.vy = (dy / d) * speed;
+  ball.vz = loft;
+  ball.lastTouch = team;
+  ball.loose = true;
+  ball.touchTimer = 0;
 }
 
-// Keep a player inside the pitch (keepers stay near their own goal).
-export function clampToPitch(p, isKeeper, teamId) {
-  const m = TUNE.playerRadius;
-  p.x = Math.max(PITCH.x + m, Math.min(PITCH.x + PITCH.w - m, p.x));
-  p.y = Math.max(PITCH.y + m, Math.min(PITCH.y + PITCH.h - m, p.y));
-  if (isKeeper) {
-    const zone = PITCH.w * 0.16;
-    if (teamId === 'home') p.x = Math.max(PITCH.x + m, Math.min(PITCH.x + zone, p.x));
-    else p.x = Math.max(PITCH.x + PITCH.w - zone, Math.min(PITCH.x + PITCH.w - m, p.x));
-  }
+export function trapBall(ball, px, py, team) {
+  // A player collecting a slow ball: stop it at their feet.
+  ball.x = px; ball.y = py;
+  ball.vx = 0; ball.vy = 0; ball.vz = 0; ball.z = 0;
+  ball.lastTouch = team;
+  ball.loose = false;
+}
+
+export function ballSpeed(ball) { return Math.hypot(ball.vx, ball.vy); }
+export function clampToPitch(x, y) {
+  return { x: clamp(x, PITCH.x0 + 14, PITCH.x1 - 14), y: clamp(y, PITCH.y0 + 14, PITCH.y1 - 14) };
 }
